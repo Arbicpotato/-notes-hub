@@ -1,0 +1,427 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Assumed Data Models
+    // ===============================================================
+    //
+    // Collection: users
+    // Document ID: userId (matches user's authentication UID)
+    // Fields:
+    //   - branch: string (required) - e.g., 'cse', 'civil', 'chemical', 'ee', 'me'
+    //   - semester: string (required) - e.g., '1' to '8'
+    //   - year: string (required) - e.g., '1' to '4'
+    //   - onboardingCompleted: boolean (required)
+    //   - updatedAt: string (required) - ISO-8601 string
+    //
+    // Collection: users/{userId}/bookmarks
+    // Document ID: noteId (matches bookmarked note's document ID)
+    // Fields:
+    //   - [inherits all fields from notes, bookmarkedAt: timestamp (required)]
+    //
+    // Collection: notes
+    // Document ID: auto-generated
+    // Fields:
+    //   - title: string (required) - Title of the note
+    //   - subject: string (required) - Subject area
+    //   - url: string (required) - Public file URL
+    //   - uploadedBy: string (required) - UID of uploader
+    //   - createdAt: timestamp (required) - Server-assigned timestamp
+    //   - branch: string (optional) - Normalized branch name
+    //   - semester: string (optional) - Normalized semester number
+    //   - year: string (optional) - Year identifier
+    //   - views: number (required) - Count of views
+    //   - likes: number (required) - Count of likes
+    //   - downloads: number (required) - Count of downloads
+    //   - qualityScore: number (required) - Quality assessment score
+    //   - status: 'pending' | 'published' | 'rejected' | 'under_review' (missing = legacy note, treated as published)
+    //   - verified: boolean - true once an admin has verified the note
+    //   - uploaderRole: 'admin' | 'student'
+    //   - uploaderName: string (optional) - display name of uploader
+    //   - ratingSum / reviewCount / reportCount: number - aggregates kept in sync with the reviews/reports subcollections
+    //   - rejectionReason, reviewedBy, reviewedAt: set by admins when moderating
+    //
+    // Collection: notes/{noteId}/reviews/{userId}   (one review per user; only users who downloaded the note)
+    // Collection: notes/{noteId}/reports/{userId}   (one report per user)
+    // Collection: admins/{userId}                   (create these documents manually in the Firebase console)
+    //
+    // Collection: circles
+    // Document ID: auto-generated
+    // Fields:
+    //   - name: string (required) - Circle name
+    //   - description: string (optional) - Short description
+    //   - branch: string (required) - Targeted branch
+    //   - semester: string (required) - Targeted semester
+    //   - createdBy: string (required) - UID of the creator
+    //   - creatorName: string (optional) - Display name of the creator
+    //   - memberCount: number (required) - Member count
+    //   - createdAt: timestamp (required) - Creation time
+    //
+    // Collection: circles/{circleId}/messages
+    // Document ID: auto-generated
+    // Fields:
+    //   - text: string (required) - Chat message content
+    //   - senderId: string (required) - Sender UID
+    //   - senderName: string (required) - Sender display name
+    //   - senderPhoto: string (optional) - Sender avatar URL
+    //   - createdAt: timestamp (required) - Dispatch time
+    //
+    // ===============================================================
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    // Check if the user is logged in
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    // Check if the authenticated user matches the specific userId
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    // Check if the signed-in user has an admin document (admins/{uid}); clients can never write this collection
+    function isAdmin() {
+      return isAuthenticated() &&
+             exists(/databases/$(database)/documents/admins/$(request.auth.uid));
+    }
+
+    // Validate that only the allowed fields are present in the map
+    function hasOnlyAllowedFields(data, allowedFields) {
+      return data.keys().hasOnly(allowedFields);
+    }
+
+    // Check if fields are unchanged during update
+    function areFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    // ===============================================================
+    // Domain Validation Functions
+    // ===============================================================
+
+    // Validate user profile schema
+    function isValidUser(data) {
+      return hasOnlyAllowedFields(data, ['branch', 'semester', 'year', 'onboardingCompleted', 'updatedAt']) &&
+             data.branch is string && data.branch.size() > 0 && data.branch.size() <= 20 &&
+             data.semester is string && data.semester.size() > 0 && data.semester.size() <= 10 &&
+             data.year is string && data.year.size() > 0 && data.year.size() <= 10 &&
+             data.onboardingCompleted is bool &&
+             data.updatedAt is string && data.updatedAt.size() <= 50;
+    }
+
+    // Validate bookmark schema
+    function isValidBookmark(data) {
+      return 'bookmarkedAt' in data;
+    }
+
+    // Validate note schema
+    function isValidNote(data) {
+      return hasOnlyAllowedFields(data, ['title', 'subject', 'subjectKey', 'contentHash', 'university', 'category', 'url', 'uploadedBy', 'createdAt', 'branch', 'semester', 'year', 'views', 'likes', 'downloads', 'qualityScore', 'description', 'fileName', 'fileType', 'fileSize', 'filePath', 'status', 'verified', 'uploaderRole', 'uploaderName', 'ratingSum', 'reviewCount', 'reportCount', 'rejectionReason', 'reviewedBy', 'reviewedAt']) &&
+             data.title is string && data.title.size() > 0 && data.title.size() <= 150 &&
+             data.subject is string && data.subject.size() > 0 && data.subject.size() <= 100 &&
+             (!('subjectKey' in data) || (data.subjectKey is string && data.subjectKey.size() <= 120)) &&
+             (!('contentHash' in data) || (data.contentHash is string && data.contentHash.size() <= 128)) &&
+             (!('university' in data) || (data.university is string && data.university.size() <= 150)) &&
+             (!('category' in data) || (data.category is string && data.category.size() <= 80)) &&
+             data.url is string && data.url.size() > 0 && data.url.size() <= 1000 &&
+             data.uploadedBy is string && data.uploadedBy.size() > 0 && data.uploadedBy.size() <= 100 &&
+             data.createdAt is timestamp &&
+             (!('branch' in data) || (data.branch is string && data.branch.size() <= 50)) &&
+             (!('semester' in data) || (data.semester is string && data.semester.size() <= 50)) &&
+             (!('year' in data) || (data.year is string && data.year.size() <= 50)) &&
+             (!('description' in data) || (data.description is string && data.description.size() <= 100000)) &&
+             (!('fileName' in data) || (data.fileName is string && data.fileName.size() <= 300)) &&
+             (!('fileType' in data) || (data.fileType is string && data.fileType.size() <= 100)) &&
+             (!('fileSize' in data) || (data.fileSize is number && data.fileSize >= 0)) &&
+             (!('filePath' in data) || (data.filePath is string && data.filePath.size() <= 500)) &&
+             (!('status' in data) || data.status in ['pending', 'published', 'rejected', 'under_review']) &&
+             (!('verified' in data) || data.verified is bool) &&
+             (!('uploaderRole' in data) || data.uploaderRole in ['admin', 'student']) &&
+             (!('uploaderName' in data) || (data.uploaderName is string && data.uploaderName.size() <= 100)) &&
+             (!('ratingSum' in data) || (data.ratingSum is number && data.ratingSum >= 0)) &&
+             (!('reviewCount' in data) || (data.reviewCount is number && data.reviewCount >= 0)) &&
+             (!('reportCount' in data) || (data.reportCount is number && data.reportCount >= 0)) &&
+             (!('rejectionReason' in data) || (data.rejectionReason is string && data.rejectionReason.size() <= 300)) &&
+             (!('reviewedBy' in data) || (data.reviewedBy is string && data.reviewedBy.size() <= 100)) &&
+             (!('reviewedAt' in data) || data.reviewedAt is timestamp) &&
+             data.views is number && data.views >= 0 &&
+             data.likes is number && data.likes >= 0 &&
+             data.downloads is number && data.downloads >= 0 &&
+             data.qualityScore is number;
+    }
+
+    // Validate review schema (document id is the reviewer's uid, so one review per user per note)
+    function isValidReview(data) {
+      return hasOnlyAllowedFields(data, ['rating', 'comment', 'tags', 'reviewerName', 'createdAt', 'updatedAt']) &&
+             data.rating is int && data.rating >= 1 && data.rating <= 5 &&
+             (!('comment' in data) || (data.comment is string && data.comment.size() <= 500)) &&
+             (!('tags' in data) || (data.tags is list && data.tags.size() <= 4)) &&
+             (!('reviewerName' in data) || (data.reviewerName is string && data.reviewerName.size() <= 100)) &&
+             data.createdAt is timestamp &&
+             data.updatedAt is timestamp;
+    }
+
+    // Validate report schema (document id is the reporter's uid, so one report per user per note)
+    function isValidReport(data) {
+      return hasOnlyAllowedFields(data, ['reason', 'details', 'createdAt']) &&
+             data.reason is string && data.reason.size() > 0 && data.reason.size() <= 80 &&
+             (!('details' in data) || (data.details is string && data.details.size() <= 300)) &&
+             data.createdAt is timestamp;
+    }
+
+    // Validate circle schema
+    function isValidCircle(data) {
+      return hasOnlyAllowedFields(data, ['name', 'description', 'branch', 'semester', 'createdBy', 'creatorName', 'memberCount', 'createdAt']) &&
+             data.name is string && data.name.size() > 0 && data.name.size() <= 100 &&
+             (!('description' in data) || (data.description is string && data.description.size() <= 500)) &&
+             data.branch is string && data.branch.size() <= 50 &&
+             data.semester is string && data.semester.size() <= 50 &&
+             data.createdBy is string && data.createdBy.size() <= 100 &&
+             (!('creatorName' in data) || data.creatorName == null || (data.creatorName is string && data.creatorName.size() <= 100)) &&
+             data.memberCount is number && data.memberCount >= 0 &&
+             data.createdAt is timestamp;
+    }
+
+    // Validate message schema
+    function isValidMessage(data) {
+      return hasOnlyAllowedFields(data, ['text', 'senderId', 'senderName', 'senderPhoto', 'createdAt', 'noteId', 'noteTitle', 'noteSubject', 'noteUrl']) &&
+             data.text is string && data.text.size() > 0 && data.text.size() <= 5000 &&
+             data.senderId is string && data.senderId.size() <= 100 &&
+             data.senderName is string && data.senderName.size() <= 100 &&
+             (!('senderPhoto' in data) || data.senderPhoto == null || (data.senderPhoto is string && data.senderPhoto.size() <= 2000)) &&
+             (!('noteId' in data) || (data.noteId is string && data.noteId.size() <= 150)) &&
+             (!('noteTitle' in data) || (data.noteTitle is string && data.noteTitle.size() <= 200)) &&
+             (!('noteSubject' in data) || (data.noteSubject is string && data.noteSubject.size() <= 120)) &&
+             (!('noteUrl' in data) || (data.noteUrl is string && data.noteUrl.size() <= 1000)) &&
+             data.createdAt is timestamp;
+    }
+
+    // ===============================================================
+    // Collection Match Rules
+    // ===============================================================
+
+    // Users Collection
+    match /users/{userId} {
+      allow read: if isOwner(userId);
+      allow create: if isOwner(userId) && isValidUser(request.resource.data);
+      allow update: if isOwner(userId) && isValidUser(request.resource.data);
+      allow delete: if isOwner(userId);
+
+      // User Bookmarks Subcollection
+      match /bookmarks/{bookmarkId} {
+        allow read: if isOwner(userId);
+        allow create, update: if isOwner(userId) && isValidBookmark(request.resource.data);
+        allow delete: if isOwner(userId);
+      }
+
+      // User Study Plans Subcollection
+      match /studyPlans/{planId} {
+        allow read, write: if isOwner(userId);
+      }
+
+      // User Exam Blueprints Subcollection
+      match /blueprints/{blueprintId} {
+        allow read, write: if isOwner(userId);
+      }
+
+      // User Activity Subcollection
+      match /activity/{activityId} {
+        allow read, write: if isOwner(userId);
+      }
+
+      // User Liked Notes Subcollection
+      match /likedNotes/{noteId} {
+        allow read, write: if isOwner(userId);
+      }
+
+      // User Downloaded Notes Subcollection
+      match /downloadedNotes/{noteId} {
+        allow read, write: if isOwner(userId);
+      }
+
+      // User Curriculum Progress Subcollection (synced across devices)
+      match /curriculumProgress/{docId} {
+        allow read, write: if isOwner(userId);
+      }
+
+      // User Study Stats Subcollection (streak, quizzes, blueprints synced across devices)
+      match /studyStats/{docId} {
+        allow read, write: if isOwner(userId);
+      }
+
+      // User Joined Circles Subcollection (deduplicates memberCount increments across devices)
+      match /joinedCircles/{circleId} {
+        allow read, write: if isOwner(userId);
+      }
+    }
+
+    // Admins Collection: clients may only read their own admin document; it is created manually in the console
+    match /admins/{adminId} {
+      allow read: if isOwner(adminId);
+      allow write: if false;
+    }
+
+    // Notes Collection
+    match /notes/{noteId} {
+
+      // Fields only admins may change on a note (moderation state)
+      function moderationFields() {
+        return ['status', 'verified', 'uploaderRole', 'uploaderName', 'ratingSum', 'reviewCount', 'reportCount', 'rejectionReason', 'reviewedBy', 'reviewedAt'];
+      }
+
+      // A rating change must match exactly what the caller's own review document did in the same batched write
+      function ratingUpdateOk() {
+        let rPath = /databases/$(database)/documents/notes/$(noteId)/reviews/$(request.auth.uid);
+        let oldSum = resource.data.get('ratingSum', 0);
+        let oldCount = resource.data.get('reviewCount', 0);
+        let newSum = request.resource.data.get('ratingSum', 0);
+        let newCount = request.resource.data.get('reviewCount', 0);
+        return (
+          // new review
+          (!exists(rPath) && existsAfter(rPath) &&
+            newCount == oldCount + 1 &&
+            newSum == oldSum + getAfter(rPath).data.rating) ||
+          // edited review
+          (exists(rPath) && existsAfter(rPath) &&
+            newCount == oldCount &&
+            newSum == oldSum + getAfter(rPath).data.rating - get(rPath).data.rating) ||
+          // deleted review
+          (exists(rPath) && !existsAfter(rPath) &&
+            newCount == oldCount - 1 &&
+            newSum == oldSum - get(rPath).data.rating)
+        );
+      }
+
+      // A report count change must match a brand-new report document by the caller in the same batched write
+      function reportUpdateOk() {
+        let rPath = /databases/$(database)/documents/notes/$(noteId)/reports/$(request.auth.uid);
+        return !exists(rPath) && existsAfter(rPath) &&
+               request.resource.data.get('reportCount', 0) == resource.data.get('reportCount', 0) + 1;
+      }
+
+      // Everyone signed in can read; the app hides non-published notes from other students
+      allow read: if isAuthenticated();
+
+      // Admin uploads publish immediately (and may be verified).
+      // Student uploads must start as pending, unverified, with no ratings or reports.
+      allow create: if isAuthenticated() &&
+                      request.resource.data.uploadedBy == request.auth.uid &&
+                      isValidNote(request.resource.data) &&
+                      request.resource.data.get('ratingSum', 0) == 0 &&
+                      request.resource.data.get('reviewCount', 0) == 0 &&
+                      request.resource.data.get('reportCount', 0) == 0 &&
+                      (
+                        (isAdmin() &&
+                          request.resource.data.status == 'published' &&
+                          request.resource.data.uploaderRole == 'admin') ||
+                        (!isAdmin() &&
+                          request.resource.data.status == 'pending' &&
+                          request.resource.data.uploaderRole == 'student' &&
+                          request.resource.data.verified == false)
+                      );
+
+      allow update: if isAuthenticated() && (
+                      // Case 1: Admin moderates (status, verified, rejection reason, resets report count); ratings stay untouchable
+                      (isAdmin() &&
+                        isValidNote(request.resource.data) &&
+                        areFieldsUnchanged(['uploadedBy', 'createdAt', 'ratingSum', 'reviewCount'])) ||
+                      // Case 2: Owner edits their own note but can never touch moderation state
+                      (resource.data.uploadedBy == request.auth.uid &&
+                        isValidNote(request.resource.data) &&
+                        areFieldsUnchanged(moderationFields())) ||
+                      // Case 3: Peer updates engagement stats (views, likes, downloads), locking down all other fields
+                      (
+                        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['views', 'likes', 'downloads']) &&
+                        request.resource.data.views is number && request.resource.data.views >= resource.data.views &&
+                        request.resource.data.likes is number && request.resource.data.likes >= 0 &&
+                        (request.resource.data.likes == resource.data.likes || request.resource.data.likes == resource.data.likes + 1 || request.resource.data.likes == resource.data.likes - 1) &&
+                        request.resource.data.downloads is number && request.resource.data.downloads >= resource.data.downloads
+                      ) ||
+                      // Case 4: Rating aggregates change together with the caller's own review
+                      (
+                        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['ratingSum', 'reviewCount']) &&
+                        ratingUpdateOk()
+                      ) ||
+                      // Case 5: Report count changes together with the caller's own new report
+                      (
+                        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['reportCount']) &&
+                        reportUpdateOk()
+                      )
+                    );
+
+      allow delete: if isAuthenticated() && (resource.data.uploadedBy == request.auth.uid || isAdmin());
+
+      // Reviews: one per user, only after downloading the note, never on your own note
+      match /reviews/{reviewerId} {
+        allow read: if isAuthenticated();
+        allow create: if isOwner(reviewerId) &&
+                        isValidReview(request.resource.data) &&
+                        exists(/databases/$(database)/documents/users/$(reviewerId)/downloadedNotes/$(noteId)) &&
+                        get(/databases/$(database)/documents/notes/$(noteId)).data.uploadedBy != reviewerId;
+        allow update: if isOwner(reviewerId) &&
+                        isValidReview(request.resource.data) &&
+                        request.resource.data.createdAt == resource.data.createdAt;
+        allow delete: if isOwner(reviewerId);
+      }
+
+      // Reports: one per user; only the reporter and admins can read them
+      match /reports/{reporterId} {
+        allow read: if isOwner(reporterId) || isAdmin();
+        allow create: if isOwner(reporterId) && isValidReport(request.resource.data);
+        allow delete: if isAdmin();
+      }
+    }
+
+    // Study Circles Collection
+    match /circles/{circleId} {
+      allow read: if isAuthenticated();
+      allow create: if isAuthenticated() && 
+                      request.resource.data.createdBy == request.auth.uid && 
+                      isValidCircle(request.resource.data);
+                      
+      allow update: if isAuthenticated() && (
+                      // Case 1: Creator updates details
+                      (resource.data.createdBy == request.auth.uid && isValidCircle(request.resource.data)) ||
+                      // Case 2: Peer updates member count, locking down other fields
+                      (
+                        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['memberCount']) &&
+                        areFieldsUnchanged(['name', 'description', 'branch', 'semester', 'createdBy', 'creatorName', 'createdAt']) &&
+                        request.resource.data.memberCount is number
+                      )
+                    );
+                    
+      allow delete: if isAuthenticated() && resource.data.createdBy == request.auth.uid;
+
+      // Circle Chat Messages Subcollection
+      match /messages/{messageId} {
+        allow read: if isAuthenticated();
+        allow create: if isAuthenticated() && 
+                        request.resource.data.senderId == request.auth.uid && 
+                        isValidMessage(request.resource.data);
+        allow update, delete: if isAuthenticated() && resource.data.senderId == request.auth.uid;
+      }
+
+      // Circle Live Typing Indicators Subcollection
+      match /typing/{typingUserId} {
+        allow read: if isAuthenticated();
+        allow write: if isAuthenticated() && typingUserId == request.auth.uid;
+      }
+    }
+
+    // AI Cache Collection
+    match /aiCache/{cacheId} {
+      allow read: if isAuthenticated();
+      allow create: if isAuthenticated();
+    }
+
+    // Default deny all other collections
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
